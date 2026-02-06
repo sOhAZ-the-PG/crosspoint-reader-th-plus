@@ -181,6 +181,7 @@ bool Section::createSectionFile(const int fontId, const float lineCompression, c
   }
   writeSectionFileHeader(fontId, lineCompression, extraParagraphSpacing, paragraphAlignment, viewportWidth,
                          viewportHeight, hyphenationEnabled);
+
   std::vector<uint32_t> lut = {};
 
   ChapterHtmlSlimParser visitor(

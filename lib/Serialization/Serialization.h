@@ -58,6 +58,11 @@ static void readPod(FsFile& file, T& value) {
   file.read(reinterpret_cast<uint8_t*>(&value), sizeof(T));
 }
 
+template <typename T>
+[[nodiscard]] static bool readPodChecked(FsFile& file, T& value) {
+  return file.read(reinterpret_cast<uint8_t*>(&value), sizeof(T)) == sizeof(T);
+}
+
 static void writeString(std::ostream& os, const std::string& s) {
   const uint32_t len = s.size();
   writePod(os, len);
@@ -105,14 +110,15 @@ static void writeString(FsFile& file, const std::string& s) {
 #endif
 }
 
-static void readString(std::istream& is, std::string& s) {
+static bool readString(std::istream& is, std::string& s) {
   uint32_t len;
   readPod(is, len);
   s.resize(len);
   is.read(&s[0], len);
+  return is.good();
 }
 
-static void readString(FsFile& file, std::string& s) {
+static bool readString(FsFile& file, std::string& s) {
   uint32_t len;
   readPod(file, len);
 
@@ -120,6 +126,8 @@ static void readString(FsFile& file, std::string& s) {
   if (len > 65536) {
     Serial.printf("[SER] readString: length %u exceeds maximum, truncating\n", len);
     len = 0;
+    s.clear();
+    return false;
   }
 
   s.resize(len);
@@ -176,5 +184,6 @@ static void readString(FsFile& file, std::string& s) {
     }
 #endif
   }
+  return true;
 }
 }  // namespace serialization

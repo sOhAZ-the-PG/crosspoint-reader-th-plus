@@ -4,6 +4,7 @@
 #include <SdFat.h>
 #include <picojpeg.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -166,6 +167,57 @@ static void writeBmpHeader2bit(Print& bmpOut, const int width, const int height)
   }
 }
 
+// JPEG SOF markers - detect unsupported encoding types
+// SOF0 (0xC0) = Baseline DCT (supported)
+// SOF1 (0xC1) = Extended sequential DCT (supported)
+// SOF2 (0xC2) = Progressive DCT (NOT supported)
+// SOF9 (0xC9) = Extended sequential DCT, arithmetic (NOT supported)
+// SOF10 (0xCA) = Progressive DCT, arithmetic (NOT supported)
+static bool isUnsupportedJpeg(FsFile& file) {
+  const uint64_t originalPos = file.position();
+  file.seek(0);
+
+  uint8_t buf[2];
+  bool isProgressive = false;
+
+  // Scan for SOF marker
+  while (file.read(buf, 1) == 1) {
+    if (buf[0] != 0xFF) continue;
+
+    if (file.read(buf, 1) != 1) break;
+
+    // Skip padding FFs
+    while (buf[0] == 0xFF) {
+      if (file.read(buf, 1) != 1) break;
+    }
+
+    const uint8_t marker = buf[0];
+
+    // Check for unsupported SOF markers (progressive or arithmetic coding)
+    if (marker == 0xC2 || marker == 0xC9 || marker == 0xCA) {
+      isProgressive = true;
+      break;
+    }
+
+    // Baseline/extended sequential DCT - supported
+    if (marker == 0xC0 || marker == 0xC1) {
+      isProgressive = false;
+      break;
+    }
+
+    // Skip variable-length segments (not SOF, SOS, or standalone markers)
+    if (marker != 0xD8 && marker != 0xD9 && marker != 0x01 && !(marker >= 0xD0 && marker <= 0xD7)) {
+      if (file.read(buf, 2) != 2) break;
+      const uint16_t len = (buf[0] << 8) | buf[1];
+      if (len < 2) break;
+      file.seek(file.position() + len - 2);
+    }
+  }
+
+  file.seek(originalPos);
+  return isProgressive;
+}
+
 // Callback function for picojpeg to read JPEG data
 unsigned char JpegToBmpConverter::jpegReadCallback(unsigned char* pBuf, const unsigned char buf_size,
                                                    unsigned char* pBytes_actually_read, void* pCallback_data) {
@@ -200,9 +252,15 @@ unsigned char JpegToBmpConverter::jpegReadCallback(unsigned char* pBuf, const un
 
 // Internal implementation with configurable target size and bit depth
 bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bmpOut, int targetWidth, int targetHeight,
-                                                     bool oneBit, bool crop) {
-  Serial.printf("[%lu] [JPG] Converting JPEG to %s BMP (target: %dx%d)\n", millis(), oneBit ? "1-bit" : "2-bit",
-                targetWidth, targetHeight);
+                                                     bool oneBit, bool quickMode) {
+  Serial.printf("[%lu] [JPG] Converting JPEG to %s BMP (target: %dx%d)%s\n", millis(), oneBit ? "1-bit" : "2-bit",
+                targetWidth, targetHeight, quickMode ? " [QUICK]" : "");
+
+  // Check for unsupported JPEG encoding (progressive or arithmetic) before attempting decode
+  if (isUnsupportedJpeg(jpegFile)) {
+    Serial.printf("[%lu] [JPG] Unsupported JPEG encoding (progressive or arithmetic), skipping\n", millis());
+    return false;
+  }
 
   // Setup context for picojpeg callback
   JpegReadContext context = {.file = jpegFile, .bufferPos = 0, .bufferFilled = 0};
@@ -241,13 +299,8 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
     // Calculate scale to fit within target dimensions while maintaining aspect ratio
     const float scaleToFitWidth = static_cast<float>(targetWidth) / imageInfo.m_width;
     const float scaleToFitHeight = static_cast<float>(targetHeight) / imageInfo.m_height;
-    // We scale to the smaller dimension, so we can potentially crop later.
-    float scale = 1.0;
-    if (crop) {  // if we will crop, scale to the smaller dimension
-      scale = (scaleToFitWidth > scaleToFitHeight) ? scaleToFitWidth : scaleToFitHeight;
-    } else {  // else, scale to the larger dimension to fit
-      scale = (scaleToFitWidth < scaleToFitHeight) ? scaleToFitWidth : scaleToFitHeight;
-    }
+    // Choose smaller scale factor to ensure image fits within target dimensions (contain mode)
+    const float scale = std::min(scaleToFitWidth, scaleToFitHeight);
 
     outWidth = static_cast<int>(imageInfo.m_width * scale);
     outHeight = static_cast<int>(imageInfo.m_height * scale);
@@ -306,20 +359,40 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
     return false;
   }
 
-  // Create ditherer if enabled
+  // Create ditherer if enabled (skip in quickMode for faster preview)
   // Use OUTPUT dimensions for dithering (after prescaling)
   AtkinsonDitherer* atkinsonDitherer = nullptr;
   FloydSteinbergDitherer* fsDitherer = nullptr;
   Atkinson1BitDitherer* atkinson1BitDitherer = nullptr;
 
-  if (oneBit) {
-    // For 1-bit output, use Atkinson dithering for better quality
-    atkinson1BitDitherer = new Atkinson1BitDitherer(outWidth);
-  } else if (!USE_8BIT_OUTPUT) {
-    if (USE_ATKINSON) {
-      atkinsonDitherer = new AtkinsonDitherer(outWidth);
-    } else if (USE_FLOYD_STEINBERG) {
-      fsDitherer = new FloydSteinbergDitherer(outWidth);
+  if (!quickMode) {
+    if (oneBit) {
+      // For 1-bit output, use Atkinson dithering for better quality
+      atkinson1BitDitherer = new (std::nothrow) Atkinson1BitDitherer(outWidth);
+      if (!atkinson1BitDitherer) {
+        Serial.printf("[%lu] [JPG] Failed to allocate 1-bit ditherer\n", millis());
+        free(mcuRowBuffer);
+        free(rowBuffer);
+        return false;
+      }
+    } else if (!USE_8BIT_OUTPUT) {
+      if (USE_ATKINSON) {
+        atkinsonDitherer = new (std::nothrow) AtkinsonDitherer(outWidth);
+        if (!atkinsonDitherer) {
+          Serial.printf("[%lu] [JPG] Failed to allocate Atkinson ditherer\n", millis());
+          free(mcuRowBuffer);
+          free(rowBuffer);
+          return false;
+        }
+      } else if (USE_FLOYD_STEINBERG) {
+        fsDitherer = new (std::nothrow) FloydSteinbergDitherer(outWidth);
+        if (!fsDitherer) {
+          Serial.printf("[%lu] [JPG] Failed to allocate Floyd-Steinberg ditherer\n", millis());
+          free(mcuRowBuffer);
+          free(rowBuffer);
+          return false;
+        }
+      }
     }
   }
 
@@ -382,7 +455,7 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
             const uint8_t r = imageInfo.m_pMCUBufR[pixelOffset];
             const uint8_t g = imageInfo.m_pMCUBufG[pixelOffset];
             const uint8_t b = imageInfo.m_pMCUBufB[pixelOffset];
-            gray = (r * 25 + g * 50 + b * 25) / 100;
+            gray = rgbToGray(r, g, b);
           }
 
           mcuRowBuffer[blockY * imageInfo.m_width + pixelX] = gray;
@@ -423,7 +496,10 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
           for (int x = 0; x < outWidth; x++) {
             const uint8_t gray = adjustPixel(mcuRowBuffer[bufferY * imageInfo.m_width + x]);
             uint8_t twoBit;
-            if (atkinsonDitherer) {
+            if (quickMode) {
+              // Quick mode: simple threshold (faster, no dithering)
+              twoBit = quantizeSimple(gray);
+            } else if (atkinsonDitherer) {
               twoBit = atkinsonDitherer->processPixel(gray, x);
             } else if (fsDitherer) {
               twoBit = fsDitherer->processPixel(gray, x);
@@ -499,7 +575,10 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
             for (int x = 0; x < outWidth; x++) {
               const uint8_t gray = adjustPixel((rowCount[x] > 0) ? (rowAccum[x] / rowCount[x]) : 0);
               uint8_t twoBit;
-              if (atkinsonDitherer) {
+              if (quickMode) {
+                // Quick mode: simple threshold (faster, no dithering)
+                twoBit = quantizeSimple(gray);
+              } else if (atkinsonDitherer) {
                 twoBit = atkinsonDitherer->processPixel(gray, x);
               } else if (fsDitherer) {
                 twoBit = fsDitherer->processPixel(gray, x);
@@ -554,8 +633,8 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
 }
 
 // Core function: Convert JPEG file to 2-bit BMP (uses default target size)
-bool JpegToBmpConverter::jpegFileToBmpStream(FsFile& jpegFile, Print& bmpOut, bool crop) {
-  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, TARGET_MAX_WIDTH, TARGET_MAX_HEIGHT, false, crop);
+bool JpegToBmpConverter::jpegFileToBmpStream(FsFile& jpegFile, Print& bmpOut) {
+  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, TARGET_MAX_WIDTH, TARGET_MAX_HEIGHT, false);
 }
 
 // Convert with custom target size (for thumbnails, 2-bit)
@@ -564,8 +643,19 @@ bool JpegToBmpConverter::jpegFileToBmpStreamWithSize(FsFile& jpegFile, Print& bm
   return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, false);
 }
 
-// Convert to 1-bit BMP (black and white only, no grays) for fast home screen rendering
+// Convert to 1-bit BMP (black and white only, no grays) using default target size
+bool JpegToBmpConverter::jpegFileTo1BitBmpStream(FsFile& jpegFile, Print& bmpOut) {
+  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, TARGET_MAX_WIDTH, TARGET_MAX_HEIGHT, true);
+}
+
+// Convert to 1-bit BMP with custom target size (for thumbnails)
 bool JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(FsFile& jpegFile, Print& bmpOut, int targetMaxWidth,
                                                          int targetMaxHeight) {
   return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, true);
+}
+
+// Quick preview mode: simple threshold instead of dithering (faster but lower quality)
+bool JpegToBmpConverter::jpegFileToBmpStreamQuick(FsFile& jpegFile, Print& bmpOut, int targetMaxWidth,
+                                                  int targetMaxHeight) {
+  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, false, true);
 }

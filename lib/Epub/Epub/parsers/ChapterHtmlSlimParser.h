@@ -7,7 +7,9 @@
 #include <memory>
 
 #include "../ParsedText.h"
+#include "../blocks/ImageBlock.h"
 #include "../blocks/TextBlock.h"
+#include "../RenderConfig.h"
 
 class Page;
 class GfxRenderer;
@@ -38,9 +40,27 @@ class ChapterHtmlSlimParser {
   uint16_t viewportHeight;
   bool hyphenationEnabled;
 
+  int horizontalPadding = 5;
+  int statusBarMargin = 19;
+
+  // Image support
+  std::string chapterBasePath;
+  std::string imageCachePath;
+  std::function<bool(const std::string&, Print&, size_t)> readItemFn;
+
+  // XML parser handle for stopping mid-parse
+  XML_Parser xmlParser_ = nullptr;
+  bool stopRequested_ = false;
+
+  // Image failure rate limiting - skip remaining images after consecutive failures
+  uint8_t consecutiveImageFailures_ = 0;
+  static constexpr uint8_t MAX_CONSECUTIVE_IMAGE_FAILURES = 3;
+
   void startNewTextBlock(TextBlock::Style style);
   void flushPartWordBuffer();
   void makePages();
+  std::string cacheImage(const std::string& src);
+  void addImageToPage(std::shared_ptr<ImageBlock> image);
   // Helper to flush partWordBuffer while preserving incomplete UTF-8 sequences
   static void flushPartWordBuffer(ChapterHtmlSlimParser* self, EpdFontFamily::Style fontStyle);
   // XML callbacks
